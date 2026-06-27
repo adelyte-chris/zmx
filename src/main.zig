@@ -454,6 +454,9 @@ const Client = struct {
     alloc: std.mem.Allocator,
     socket_fd: i32,
     has_pending_output: bool = false,
+    // true once the client sends .Init (zmx attach); false for transient
+    // clients such as zmx send.
+    is_terminal: bool = false,
     read_buf: ipc.SocketBuffer,
     write_buf: std.ArrayList(u8),
 
@@ -628,6 +631,30 @@ const Daemon = struct {
                 .{ self.session_name, client.socket_fd },
             );
             self.leader_client_fd = null;
+
+            // Restore leadership to the first remaining terminal client (zmx
+            // attach) so that arrow keys and other non-printable inputs are
+            // forwarded immediately without requiring an intervening printable
+            // keystroke to trigger a leader switch via isUserInput.
+            //
+            // Plain arrow keys (ESC [ A-D with no params) fall outside the
+            // isUserInput printable/CSI-modified check, so without this
+            // restore they are silently dropped until the user types a space.
+            for (self.clients.items) |c| {
+                if (c != client and c.is_terminal) {
+                    self.setLeader(c) catch |err| {
+                        std.log.warn(
+                            "failed to send resize to restored leader err={s}",
+                            .{@errorName(err)},
+                        );
+                    };
+                    std.log.info(
+                        "restored leader session={s} fd={d}",
+                        .{ self.session_name, c.socket_fd },
+                    );
+                    break;
+                }
+            }
         }
         client.deinit();
         self.alloc.destroy(client);
@@ -938,6 +965,10 @@ const Daemon = struct {
         payload: []const u8,
     ) !void {
         if (payload.len != @sizeOf(ipc.Resize)) return;
+
+        // Mark this as a persistent terminal client (zmx attach), not a
+        // transient sender, so closeClient can restore leadership to it.
+        client.is_terminal = true;
 
         // Serialize terminal state BEFORE resize to capture correct cursor position.
         // Resizing triggers reflow which can move the cursor, and the shell's
